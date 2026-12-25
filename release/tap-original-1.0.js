@@ -254,13 +254,14 @@
   }
   return false;
  }
- const buttonWords = new Set([ "btn", "button", "icon", "ico", "toggle", "control", "controls", "ctrl" ]);
+ const buttonWords = new Set([ "btn", "button", "icon", "ico", "toggle", "control", "ctrl" ]);
+ const roleControls = [ "tab", "switch", "menuitem", "option", "checkbox", "radio", "link", "slider" ].map(role => `[role="${role}"]`).join(",");
  // "speaker", "scene-text" or "menu-name" can just as well be the class of plain text, so text needs
  // another sign of being a button: a word like "btn" in the class, or a pointer cursor (checked separately).
  function isNamedControl(el) {
   if (!classHasControlWord(el)) return false;
   if (!/[\p{L}\p{N}]/u.test(el.textContent)) return true;
-  return Array.from(el.classList).some(tok => tok.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[\s_-]+/).some(part => buttonWords.has(part)));
+  return Array.from(el.classList).some(tok => tok.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[\s_-]+/).some(part => buttonWords.has(part.replace(/s?\d*$/, ""))));
  }
  const u = e => String(e ?? "").replace(/\s+/g, " ").trim();
  let d = [];
@@ -1629,7 +1630,10 @@
    a.forEach(prop => view.style.removeProperty(prop));
    if (!cs) return;
    copyViewStyle(cs, view);
-   if (view.ownerDocument !== t) recolor(view, styleSource.get(view));
+   if (view.ownerDocument !== t) {
+    recolor(view, styleSource.get(view));
+    paintParts(view, styleSource.get(view));
+   }
    if (/^H[1-6]$/.test(view.tagName) && !view.style.fontWeight && !skinOwns("font-weight")) view.style.setProperty("font-weight", "bold");
   });
   const pic = viewSkins[viewStyle.skin]?.my?.pic;
@@ -3282,7 +3286,17 @@
  const sigCost = (a2, b2) => a2 === b2 ? 0 : lastTag(a2) === lastTag(b2) ? .4 : .8;
  // Pair the lines of both sides first, then the text nodes inside each pair of lines.
  function pairTexts(sh, ot) {
-  if (sh.sigs.length === ot.sigs.length && sh.sigs.every((sig, k) => sig === ot.sigs[k])) return ot.raws.slice();
+  const nodeOf = k2 => ({
+   raw: ot.raws[k2],
+   tag: ot.lines[k2].bare ? "" : ot.sigs[k2].split("<")[0],
+   path: ot.sigs[k2].split("<"),
+   look: ot.looks[k2]
+  });
+  if (sh.sigs.length === ot.sigs.length && sh.sigs.every((sig, k) => sig === ot.sigs[k])) {
+   const same = ot.raws.slice();
+   same.from = same.map((_raw, k) => [ nodeOf(k) ]);
+   return same;
+  }
   const lineList = doc => {
    const list = [];
    doc.lines.forEach((ln, k) => {
@@ -3309,6 +3323,7 @@
    });
   }
   const raws = sh.raws.map(() => "");
+  raws.from = raws.map(() => []);
   la.forEach((a2, k) => {
    const b2 = lb[lineMap[k]];
    if (!b2) return;
@@ -3323,7 +3338,9 @@
     for (let y2 = owner.length - 2; y2 >= 0; y2--) if (owner[y2] < 0) owner[y2] = owner[y2 + 1];
    }
    owner.forEach((x2, y2) => {
-    if (x2 >= 0) raws[a2.nodes[x2]] += ot.raws[b2.nodes[y2]];
+    if (x2 < 0) return;
+    raws[a2.nodes[x2]] += ot.raws[b2.nodes[y2]];
+    raws.from[a2.nodes[x2]].push(nodeOf(b2.nodes[y2]));
    });
   });
   return raws;
@@ -3365,11 +3382,12 @@
   if (N.index) return N.index;
   const strings = [];
   const pieces = [];
-  const add = (shown, other, k) => {
+  const add = (shown, other, k, parts) => {
    if (shown && u(other)) pieces.push({
     shown: shown,
     other: other,
-    index: k
+    index: k,
+    parts: parts
    });
   };
   N.shown.literals.forEach((lit, k) => {
@@ -3388,7 +3406,7 @@
    for (let from = 0; from < a2.raws.length; ) {
     let to = from + 1;
     while (to < a2.raws.length && a2.lines[to].id === a2.lines[from].id) to++;
-    add(u(a2.raws.slice(from, to).join("")), raws.slice(from, to).join(""), k * 1e3 + from);
+    add(u(a2.raws.slice(from, to).join("")), raws.slice(from, to).join(""), k * 1e3 + from, raws.from.slice(from, to).flat());
     if (to - from > 1) for (let j2 = from; j2 < to; j2++) add(a2.texts[j2], raws[j2], k * 1e3 + 500 + j2);
     from = to;
    }
@@ -3427,7 +3445,8 @@
     kind: "m",
     index: pc.index,
     shown: tapped,
-    other: other
+    other: other,
+    parts: pc.shown.includes(SLOT) ? null : pc.parts
    });
   });
   return hits;
@@ -3554,13 +3573,15 @@
   return out;
  }
  const inlineTags = new Set("A ABBR B BDI BDO BIG CITE CODE DEL DFN EM FONT I INS KBD LABEL MARK Q RUBY RT S SAMP SMALL SPAN STRIKE STRONG SUB SUP TIME U VAR".split(" "));
+ const ownLook = el => el ? (el.getAttribute("style") || el.getAttribute("color") || "").replace(/\s+/g, "") : "";
  // Text nodes under root, with a tag path and the visual line (closest block, split at <br>) of each.
  function textPieces(root) {
   const out = {
    texts: [],
    raws: [],
    sigs: [],
-   lines: []
+   lines: [],
+   looks: []
   };
   const breaks = new Map;
   const blockIds = new Map;
@@ -3593,6 +3614,7 @@
    out.texts.push(text);
    out.raws.push(node.nodeValue);
    out.sigs.push(nodeSig(node, root));
+   out.looks.push(ownLook(node.parentElement));
    out.lines.push({
     id: `${blockIds.get(block)}.${br}.${run}`,
     sig: block === root ? "" : nodeSig(node, root).split("<").slice(-1 - depthOf(block, root)).join("<"),
@@ -3840,7 +3862,8 @@
      kind: "t",
      index: e,
      shown: l.join(" "),
-     other: u(r.other.raws.slice(e, e + l.length).join(""))
+     other: u(r.other.raws.slice(e, e + l.length).join("")),
+     parts: r.other.raws.from.slice(e, e + l.length).flat()
     });
    }
   }
@@ -3860,6 +3883,7 @@
    block: s.block,
    line: s.line,
    node: s.line.nodes[0],
+   from: r,
    hits: c,
    text: text
   };
@@ -3936,15 +3960,79 @@
   const m2 = /^rgba|[/]/.test(color) && /[,/]\s*([\d.]+)(%?)\s*\)$/.exec(color);
   return m2 ? Number(m2[1]) / (m2[2] ? 100 : 1) : 1;
  };
- // The text colour of a filled badge or of see-through gradient text is made for its own background.
- // Outside it, the box takes the colour of the first element around it without one.
- function colorSource(win, src, view) {
-  let el = src;
-  while (el && !el.contains(view) && el.parentElement) {
+ let colorPad = null;
+ const rgbaCache = new Map;
+ // Any CSS colour as [r, g, b, alpha], or null.
+ function rgbaOf(color) {
+  if (rgbaCache.has(color)) return rgbaCache.get(color);
+  let out = null;
+  const nums = (color.match(/-?[\d.]+(?:e-?\d+)?/g) || []).map(Number);
+  if (/^rgba?\([^%]*\)$/.test(color) && nums.length > 2) out = [ nums[0], nums[1], nums[2], nums[3] ?? 1 ]; else if (/^color\(srgb /.test(color) && nums.length > 2) out = [ nums[0] * 255, nums[1] * 255, nums[2] * 255, nums[3] ?? 1 ]; else {
+   try {
+    colorPad = colorPad || t.createElement("canvas").getContext("2d", {
+     willReadFrequently: true
+    });
+    colorPad.clearRect(0, 0, 1, 1);
+    colorPad.fillStyle = "rgba(0, 0, 0, 0)";
+    colorPad.fillStyle = color;
+    colorPad.fillRect(0, 0, 1, 1);
+    const px = colorPad.getImageData(0, 0, 1, 1).data;
+    out = [ px[0], px[1], px[2], px[3] / 255 ];
+   } catch {}
+  }
+  if (rgbaCache.size > 300) rgbaCache.clear();
+  rgbaCache.set(color, out);
+  return out;
+ }
+ const layOver = (top, under) => [ 0, 1, 2 ].map(k => top[k] * top[3] + under[k] * (1 - top[3]));
+ // The colour behind the box, or null when a picture makes it unknown.
+ function backdropOf(win, view) {
+  const layers = [];
+  for (let el = view; el; el = el.parentElement) {
    const cs = win.getComputedStyle(el);
-   const filled = cs.backgroundImage !== "none" || alphaOf(cs.backgroundColor) > .4;
+   if (cs.backgroundImage !== "none" && !/text/.test(cs.webkitBackgroundClip || cs.backgroundClip || "")) {
+    const stops = /url\(/.test(cs.backgroundImage) ? null : (cs.backgroundImage.match(/(?:rgba?|color)\([^()]*\)/g) || []).map(rgbaOf);
+    if (!stops || !stops.length || stops.includes(null)) return null;
+    layers.push([ 0, 1, 2, 3 ].map(k => stops.reduce((sum, stop) => sum + stop[k], 0) / stops.length));
+   }
+   const flat = rgbaOf(cs.backgroundColor);
+   if (!flat) return null;
+   layers.push(flat);
+   if (layers.some(layer => layer[3] > .97)) break;
+  }
+  let under = [ 255, 255, 255 ];
+  if (!layers.some(layer => layer[3] > .97)) {
+   // The card is see-through: what counts is the page behind it.
+   const holder = win.frameElement;
+   under = holder ? backdropOf(holder.ownerDocument.defaultView, holder) : null;
+   if (!under) return null;
+  }
+  return layers.reduceRight((below, layer) => layOver(layer, below), under);
+ }
+ function contrastOn(color, back) {
+  const fore = rgbaOf(color);
+  if (!fore || !back) return 0;
+  const [x2, y2] = [ layOver(fore, back), back ].map(rgb => rgb.map(v2 => (v2 /= 255) <= .04045 ? v2 / 12.92 : ((v2 + .055) / 1.055) ** 2.4).reduce((sum, v2, k) => sum + v2 * [ .2126, .7152, .0722 ][k], .05));
+  return Math.max(x2, y2) / Math.min(x2, y2);
+ }
+ // The text colour of a filled badge is made for its own background, and gradient text is see-through.
+ // Where such a colour can't be read, the box takes that of the first element around it that can.
+ function colorSource(win, src, view, top) {
+  let el = src, back;
+  const isFilled = e2 => {
+   const cs = win.getComputedStyle(e2);
+   return cs.backgroundImage !== "none" || alphaOf(cs.backgroundColor) > .4;
+  };
+  // Also a word inside a filled badge: its colour goes with the badge.
+  const onFill = e2 => {
+   for (;e2 && !e2.contains(view); e2 = e2.parentElement) if (isFilled(e2)) return true;
+   return false;
+  };
+  while (el && el !== top && !el.contains(view) && el.parentElement) {
+   const cs = win.getComputedStyle(el);
+   const filled = onFill(el);
    const hollow = Math.min(alphaOf(cs.color), alphaOf(cs.webkitTextFillColor || cs.color)) < .3;
-   if (!filled && !hollow) break;
+   if (!hollow && (!filled || contrastOn(cs.color, back === undefined ? back = backdropOf(win, view) : back) >= 3)) break;
    el = el.parentElement;
   }
   return el || src;
@@ -3953,10 +4041,118 @@
   if (!viewStyle.follow || skinOwns("color")) return;
   const win = view.ownerDocument.defaultView;
   const el = colorSource(win, src, view);
-  if (el === src) return;
   const cs = win.getComputedStyle(el);
-  view.style.setProperty("color", cs.color);
+  let color = cs.color;
+  if (alphaOf(color) < .3) {
+   // See-through text shows the card's gradient, unless the box has a background of its own.
+   const own = win.getComputedStyle(view);
+   if (own.backgroundImage !== "none" || alphaOf(own.backgroundColor) > .4) color = "rgb(128, 128, 128)";
+  }
+  if (el === src && color === cs.color) return;
+  // A card may leave its base colour unset (black) and only colour its parts.
+  const back = alphaOf(color) < .3 ? null : backdropOf(win, view);
+  if (back && contrastOn(color, back) < 3) color = [ "rgb(238, 238, 238)", "rgb(34, 34, 34)" ].sort((x2, y2) => contrastOn(y2, back) - contrastOn(x2, back))[0];
+  view.style.setProperty("color", color);
   view.style.setProperty("text-shadow", cs.textShadow);
+ }
+ // Words the card paints differently within the line (a quote, a <strong>) and the element each came from.
+ const partSource = new WeakMap;
+ function originalOfNode(N, text) {
+  if (!/[\p{L}\p{N}]/u.test(text)) return text;
+  const index = literalIndex(N);
+  const known = index.byText.get(text) ?? index.onPage.get(text);
+  if (known !== undefined) return known;
+  const hits = pieceHits(N, text);
+  return hits.length === 1 ? hits[0].other : /\p{L}/u.test(text) ? null : text;
+ }
+ // The original line cut into pieces, each with the element of the translated line it should look like.
+ // Null when the line has one look, or when the two sides don't match up.
+ function lineParts(line, hit, N, other, src) {
+  const nodes = line.nodes;
+  if (nodes.length < 2) return null;
+  const bare = str => String(str ?? "").replace(/\s+/g, "");
+  const whole = bare(other);
+  const fits = list => list.map(it2 => bare(it2.raw)).join("") === whole;
+  const els = nodes.map(node => node.parentElement);
+  let list = (hit.parts || []).filter(it2 => bare(it2.raw));
+  if (list.length && fits(list)) {
+   // The original's own markup says which words stand out; word order can differ between languages.
+   const tagOf = el => el.tagName.toLowerCase() + (el.classList.length ? "." + el.classList[0] : "");
+   const used = new Map;
+   const same = list.length === els.length;
+   list = list.map((it2, k) => {
+    let el = src;
+    if (it2.tag) {
+     let like = els.filter(e2 => e2 !== line.block && tagOf(e2) === it2.tag);
+     if (!like.length) like = els.filter(e2 => e2 !== line.block && tagOf(e2).split(".")[0] === it2.tag.split(".")[0] && !(e2.classList.length && it2.tag.includes(".")));
+     if (!like.length && !same) like = els.filter(e2 => e2 !== line.block && it2.path.slice(1).includes(tagOf(e2)));
+     const nth = used.get(it2.tag) || 0;
+     used.set(it2.tag, nth + 1);
+     el = it2.look && like.find(e2 => ownLook(e2) === it2.look) || like[Math.min(nth, like.length - 1)] || (same ? els[k] : src);
+    }
+    return {
+     raw: it2.raw,
+     el: el
+    };
+   });
+  } else {
+   list = nodes.map((node, k) => ({
+    raw: originalOfNode(N, u(node.nodeValue)),
+    el: els[k]
+   }));
+   if (!list.every(it2 => bare(it2.raw)) || !fits(list)) return null;
+  }
+  if (list.every(it2 => it2.el === src)) return null;
+  let at2 = 0;
+  return list.map((it2, k) => {
+   const from = at2;
+   for (let left = bare(it2.raw).length; left > 0 || k === list.length - 1 && at2 < other.length; at2++) if (/\S/.test(other[at2])) left--;
+   while (at2 < other.length && /\s/.test(other[at2])) at2++;
+   return {
+    str: other.slice(from, at2),
+    el: it2.el
+   };
+  });
+ }
+ function addParts(view, parts, src) {
+  view.textContent = "";
+  parts.forEach(({str, el}) => {
+   if (el === src) {
+    view.append(str);
+    return;
+   }
+   const span = view.ownerDocument.createElement("span");
+   span.className = "mt-orig-part";
+   span.textContent = str;
+   partSource.set(span, el);
+   view.append(span);
+  });
+ }
+ function paintParts(view, src) {
+  const spans = Array.from(view.querySelectorAll(".mt-orig-part"));
+  if (!spans.length) return;
+  spans.forEach(span => span.removeAttribute("style"));
+  if (!viewStyle.follow || !src?.isConnected) return;
+  const win = view.ownerDocument.defaultView;
+  const base = win.getComputedStyle(src);
+  spans.forEach(span => {
+   const el = partSource.get(span);
+   if (!el?.isConnected) return;
+   const cs = win.getComputedStyle(el);
+   [ "font-family", "font-weight", "font-style", "letter-spacing" ].forEach(prop => {
+    const val = cs.getPropertyValue(prop);
+    if (!skinOwns(prop) && val !== base.getPropertyValue(prop)) span.style.setProperty(prop, val);
+   });
+   const size = parseFloat(cs.fontSize) / parseFloat(base.fontSize);
+   if (size > 0 && Math.abs(size - 1) > .01) span.style.setProperty("font-size", `${size.toFixed(3)}em`);
+   if (/underline|line-through/.test(cs.textDecorationLine)) span.style.setProperty("text-decoration-line", cs.textDecorationLine);
+   if (skinOwns("color")) return;
+   const from = colorSource(win, el, view, src);
+   if (from === src) return;
+   const own = win.getComputedStyle(from);
+   if (own.color !== base.color) span.style.setProperty("color", own.color);
+   if (own.textShadow !== base.textShadow) span.style.setProperty("text-shadow", own.textShadow);
+  });
  }
  function St(e) {
   let t = e;
@@ -4108,10 +4304,10 @@
    if (el === body || el === doc.documentElement) break;
    let ctl = false;
    try {
-    if (el.tagName === "LABEL" && !el.control) {
+    if (el.tagName === "LABEL" && !el.control && !el.matches('[role="button"], [onclick], [tabindex]:not([tabindex="-1"])')) {
      // A label tag used for plain text.
      ctl = win.getComputedStyle(el).cursor === "pointer";
-    } else if (el.matches(n.viewControlSelector) || isNamedControl(el)) {
+    } else if (el.matches(n.viewControlSelector) || el.matches(roleControls) || isNamedControl(el)) {
      ctl = true;
     } else if (win.getComputedStyle(el).cursor === "pointer") {
      const par = el.parentElement;
@@ -4168,7 +4364,13 @@
     other: joined
    } ]
   };
-  const composed = pieceHits(N, tapped);
+  const known = literalIndex(N).onPage.get(tapped) ?? literalIndex(N).byText.get(tapped);
+  const composed = known === undefined ? pieceHits(N, tapped) : [ {
+   kind: "m",
+   index: -1,
+   shown: tapped,
+   other: known
+  } ];
   if (composed.length) return {
    el: node.parentElement,
    hits: composed
@@ -4232,9 +4434,10 @@
    vt(e, true);
    return;
   }
-  const skip = d.closest(n.ignoreSelector);
   // In a card, preformatted text and a label without a field are ordinary text.
-  if (skip && !(skip.tagName === "PRE" || skip.tagName === "LABEL" && !skip.control)) return;
+  let skip = d.closest(n.ignoreSelector);
+  while (skip && !skip.isContentEditable && (skip.tagName === "PRE" || skip.tagName === "LABEL" && !skip.control)) skip = skip.parentElement?.closest(n.ignoreSelector);
+  if (skip) return;
   if (isCardControl(i, l)) {
    cardDebug("tapped a clickable element in the card");
    return;
@@ -4450,7 +4653,10 @@
   W.style.setProperty("white-space", "pre-line");
   const U = z(t.documentElement).getPropertyValue("--SmartThemeQuoteColor").trim();
   if (U) W.style.setProperty("--mt-orig-line", U);
-  if (_.length === 1) {
+  const parts = V && H < 0 && F.length === 1 && _.length === 1 ? lineParts(V.line, F[0], V.from, _[0], src) : null;
+  if (parts) {
+   addParts(W, parts, src);
+  } else if (_.length === 1) {
    W.textContent = _[0];
   } else {
    _.forEach(e => {
@@ -4500,6 +4706,7 @@
   put(G.ref);
   if (panel && spills(f, panel, W)) put(panel);
   recolor(W, src);
+  paintParts(W, src);
   veilView(W);
   vt(e);
   dress(W);
@@ -4677,17 +4884,22 @@
  }
  // A card's own rules for "button" or "*" must not reach the buttons in our boxes.
  // Rules of the card such as ".note div { padding: 20px }" would win over ours: raise ours above them.
- const forCard = css => css.replace(/\.mt-orig-view(?![\w-])/g, ".mt-orig-view:not(#mt-none)");
+ const forCard = css => css.replace(/\.mt-orig-view(?![\w-])/g, ".mt-orig-view:not(#mt-none#mt-none#mt-none)");
  // Text settings a box would otherwise inherit from the card, and the parts a card's "span" or "div" rules hit.
  const cardReset = `
-.mt-orig-view { position: static; float: none; width: auto; min-width: 0; max-width: none; height: auto; min-height: 0; max-height: none; border: 0; outline: 0; transform: none; filter: none; text-decoration: none; overflow: visible; -webkit-text-fill-color: currentcolor; -webkit-text-stroke-width: 0; text-transform: none; text-indent: 0; word-spacing: normal; word-break: normal; overflow-wrap: anywhere; }
-.mt-orig-view .mt-orig-line, .mt-orig-view .mt-w, .mt-orig-view .mt-rw, .mt-orig-view .mt-rb { position: static; float: none; width: auto; min-width: 0; max-width: none; height: auto; margin: 0; padding: 0; color: inherit; background: none; border: 0; font: inherit; letter-spacing: inherit; text-shadow: inherit; opacity: 1; transform: none; box-shadow: none; }
+.mt-orig-view { color: inherit; font-family: inherit; line-height: inherit; letter-spacing: inherit; text-shadow: inherit; position: static; float: none; width: auto; min-width: 0; max-width: none; height: auto; min-height: 0; max-height: none; border: 0; outline: 0; transform: none; filter: none; text-decoration: none; overflow: visible; -webkit-text-fill-color: currentcolor; -webkit-text-stroke-width: 0; text-transform: none; text-indent: 0; word-spacing: normal; word-break: normal; overflow-wrap: anywhere; }
+.mt-orig-view .mt-orig-line, .mt-orig-view .mt-orig-part, .mt-orig-view .mt-w, .mt-orig-view .mt-rw, .mt-orig-view .mt-rb { position: static; float: none; width: auto; min-width: 0; max-width: none; height: auto; margin: 0; padding: 0; color: inherit; background: none; border: 0; font: inherit; letter-spacing: inherit; text-shadow: inherit; -webkit-text-fill-color: inherit; text-transform: inherit; text-decoration: none; vertical-align: baseline; opacity: 1; transform: none; box-shadow: none; }
 .mt-orig-view::before, .mt-orig-view::after { content: none; }
 .mt-orig-view .mt-orig-line { display: block; }
-.mt-orig-view .mt-w, .mt-orig-view .mt-rw { display: inline; }
+.mt-orig-view .mt-orig-part, .mt-orig-view .mt-w, .mt-orig-view .mt-rw { display: inline; }
 .mt-orig-view .mt-rb { display: ruby; }
 .mt-orig-view .mt-w { border-bottom: 1px dotted currentColor; border-radius: 3px; }
 .mt-orig-view .mt-w-on { background: rgba(128, 128, 128, .35); }
+.mt-orig-view .mt-orig-edit, .mt-orig-view .mt-orig-bar, .mt-orig-view .mt-orig-sub, .mt-orig-view .mt-orig-hint { position: static; float: none; width: auto; min-width: 0; max-width: none; height: auto; min-height: 0; max-height: none; margin: 0; padding: 0; color: inherit; background: none; border: 0; font: inherit; text-shadow: inherit; text-transform: none; transform: none; box-shadow: none; }
+.mt-orig-view .mt-orig-edit { display: block; margin-top: 8px; padding-top: 4px; border-top: 1px solid rgba(128, 128, 128, .3); font-size: .85em; line-height: 1.4; }
+.mt-orig-view .mt-orig-bar { display: flex; flex-flow: row wrap; align-items: center; justify-content: normal; gap: 2px; margin: 0 -8px; }
+.mt-orig-view .mt-orig-sub { display: flex; flex-flow: row wrap; align-items: center; justify-content: normal; gap: 6px; padding: 4px 0 2px; }
+.mt-orig-view .mt-orig-hint { display: block; padding: 2px 0; }
 `;
  const cardCss = "\n.mt-orig-view .mt-orig-edit-btn.mt-orig-edit-btn { display: inline-block; float: none; position: static; width: auto; min-width: 0; max-width: none; height: auto; min-height: 32px; margin: 0; padding: 4px 8px; font: inherit; color: inherit; background: none; border: 0; border-radius: 7px; box-shadow: none; transform: none; text-shadow: none; text-transform: none; letter-spacing: normal; }\n.mt-orig-view .mt-orig-sub .mt-orig-edit-btn.mt-orig-edit-btn { padding: 4px 12px; background: rgba(128, 128, 128, .18); }\n.mt-orig-view .mt-orig-edit-btn.mt-orig-edit-btn.mt-on { background: rgba(128, 128, 128, .22); box-shadow: inset 0 0 0 1px currentColor; }\n.mt-orig-view .mt-orig-edit-btn.mt-orig-edit-btn:active { background: rgba(128, 128, 128, .35); }\n.mt-orig-view .mt-orig-edit-btn.mt-orig-edit-btn[data-act=\"done\"] { margin-left: auto; }\n.mt-orig-view.mt-selecting *:not(rt) { -webkit-user-select: text !important; user-select: text !important; }\n.mt-orig-view.mt-selecting .mt-orig-edit, .mt-orig-view.mt-selecting .mt-orig-edit * { -webkit-user-select: none !important; user-select: none !important; }\n";
  const Nt = t.createElement("style");
