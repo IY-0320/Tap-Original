@@ -3030,6 +3030,8 @@
  let sheet = null;
  const meaningCache = new Map;
  const meaningPending = new Map;
+ // Asked twice: an old reply that comes in late must not replace the newer one.
+ const meaningLatest = new Map;
  async function quickMeaning(text) {
   const ctx = c();
   const res = await e.fetch("/api/translate/google", {
@@ -3090,21 +3092,77 @@
   return cleanAnswer(typeof res === "string" ? res : res?.content);
  }
  const cleanAnswer = text => String(text || "").replace(/<think>[\s\S]*?<\/think>/gi, "").replace(/\*\*|^#+\s*|```\w*/gm, "").replace(/\n{3,}/g, "\n\n").trim();
+ // Some relay servers send their error as if it were the answer, e.g. "[upstream 524] error code: 524".
+ // Our answers are in Korean with fixed labels, so anything else that reads like an error is one.
+ function answerError(text) {
+  if (/^\s*(품사|뜻|이 문장에서|예문)\s*[:：]/m.test(text)) return null;
+  const bad = !/[가-힣]/.test(text) || /^[\s\[({<"'*]*(upstream|error|http|status|proxy|bad gateway|오류|에러)/i.test(text) || /\b(error code|status code|upstream|timed? ?out)\b/i.test(text);
+  if (!bad) return null;
+  return Object.assign(new Error(`error as answer: ${text.slice(0, 200)}`), {
+   note: failNote((text.match(/(?:^|\D)([45]\d\d)(?!\d)/) || [])[1])
+  });
+ }
+ function failNote(code) {
+  const why = /^(408|504|522|524)$/.test(code) ? "AI 서버가 제시간에 답하지 못했어요" : code === "429" ? "요청이 많아 AI 서버가 잠시 막았어요" : "AI 답을 받지 못했어요";
+  return `${why}${code ? ` (${code})` : ""}.`;
+ }
  // Answers are always shown as text; only our own labels are set in bold.
+ // The main meanings come first and large, the rest follows in two columns.
  function answerNodes(text) {
-  return text.split("\n").map(line => {
-   const row = t.createElement("div");
-   const m2 = line.match(/^\s*(품사|뜻|이 문장에서|예문)\s*[:：]\s*(.*)$/);
-   if (!m2) {
-    row.textContent = line.trim();
-    return row;
-   }
+  const make = (cls, str) => {
+   const node = t.createElement("div");
+   node.className = cls;
+   if (str) node.textContent = str;
+   return node;
+  };
+  const dim = str => {
+   const node = t.createElement("span");
+   node.className = "mt-ans-dim";
+   node.textContent = str;
+   return node;
+  };
+  const parts = [];
+  text.split("\n").forEach(raw => {
+   const line = raw.trim();
+   if (!line) return;
+   const m2 = line.match(/^(품사|뜻|이 문장에서|예문)\s*(?:[:：]\s*(.*))?$/);
+   if (m2) parts.push({
+    name: m2[1],
+    lines: m2[2] ? [ m2[2] ] : []
+   }); else if (parts.length) parts[parts.length - 1].lines.push(line); else parts.push({
+    name: "",
+    lines: [ line ]
+   });
+  });
+  const main = [];
+  const rows = parts.filter(part => part.lines.length).map(part => {
+   const box = make("mt-ans-text");
+   part.lines.forEach(line => {
+    const row = make("mt-ans-line");
+    const sense = part.name === "뜻" && line.match(/^((?:\d+[.)]|[①-⑨•*-])\s*)?((?:[(（][^)）]*[)）]\s*)?)((?!\d+[.)]\s)[^\s(（].*?)(?:\s*([(（].*)|\s+[-–—:]\s+(.+)|:\s*(.+))?$/);
+    if (sense) {
+     const word = t.createElement("b");
+     word.textContent = sense[3];
+     row.append(sense[1] ? `${sense[1].trim()} ` : "", sense[2] ? dim(sense[2]) : "", word);
+     const about = sense[4] ? sense[4].replace(/^[(（]([^()（）]*)[)）]\s*[.。]?$/, "$1") : sense[5] || sense[6];
+     if (about) row.append(" ", dim(about));
+     // A long sentence is an explanation, not a word to show large.
+     if (sense[3].length <= 24 && !main.includes(sense[3]) && main.length < 3) main.push(sense[3]);
+    } else {
+     const pair = part.name === "예문" && line.match(/^(.+?)\s+[-–—]\s+(.+)$/);
+     if (pair) row.append(`${pair[1]} `, dim(pair[2])); else row.textContent = line;
+    }
+    box.appendChild(row);
+   });
+   if (!part.name) return box;
+   const row = make("mt-ans-row");
    const name = t.createElement("b");
    name.className = "mt-word-label";
-   name.textContent = m2[1];
-   row.append(name, m2[2]);
+   name.textContent = part.name === "이 문장에서" ? "이 문장" : part.name;
+   row.append(name, box);
    return row;
   });
+  return main.length ? [ make("mt-ans-main", main.join(", ")), ...rows ] : rows;
  }
  function siteLink(site, lang, text) {
   const q2 = encodeURIComponent(text);
@@ -3135,7 +3193,7 @@
   el.className = "mt-word";
   el.setAttribute("role", "dialog");
   el.setAttribute("aria-label", "단어 찾기");
-  el.innerHTML = '<div class="mt-word-head"><div class="mt-word-title"></div><button type="button" class="mt-word-x" aria-label="닫기">✕</button></div><div class="mt-word-base"></div><div class="mt-set-seg mt-word-tabs" role="group" aria-label="뜻 찾는 방법"></div><div class="mt-word-body"></div><div class="mt-word-acts"></div>';
+  el.innerHTML = '<div class="mt-word-head"><div class="mt-word-title"></div><button type="button" class="mt-word-redo" title="다시 물어보기" aria-label="다시 물어보기" hidden>↻ 다시</button><button type="button" class="mt-word-x" aria-label="닫기">✕</button></div><div class="mt-word-base"></div><div class="mt-set-seg mt-word-tabs" role="group" aria-label="뜻 찾는 방법"></div><div class="mt-word-body"></div><div class="mt-word-acts"></div>';
   layerOf(info.view).appendChild(el);
   sheet = {
    el: el,
@@ -3170,7 +3228,11 @@
   el.querySelector(".mt-word-base").textContent = look !== surface ? `기본형 ${look}` : "";
   const body = el.querySelector(".mt-word-body");
   const tabs = el.querySelector(".mt-word-tabs");
-  const show = async kind => {
+  const redo = el.querySelector(".mt-word-redo");
+  redo.hidden = true;
+  redo.onclick = () => show("ai", true);
+  const show = async (kind, again) => {
+   redo.hidden = kind !== "ai";
    cur.kind = kind;
    Array.from(tabs.children).forEach(btn => {
     const on = btn.dataset.kind === kind;
@@ -3193,32 +3255,61 @@
    }
    const key = kind === "ai" ? `ai|${readCfg.profile}|${look}|${sentence}` : `quick|${look}`;
    const mine = cur.ask = (cur.ask || 0) + 1;
-   const put = (text, bad) => {
+   // state: "" = an answer, "wait" = still asking, "bad" = no answer
+   const put = (text, state = "") => {
     if (sheet !== cur || cur.turn !== turn || cur.ask !== mine) return;
-    if (kind === "ai" && !bad) body.replaceChildren(...answerNodes(text)); else body.textContent = text;
+    const note = t.createElement("div");
+    note.className = state ? "mt-dim" : "";
+    note.textContent = text;
+    body.replaceChildren(...kind === "ai" && !state ? answerNodes(text) : [ note ]);
+    body.classList.remove("mt-dim");
+    if (state === "bad") offerAgain();
+    redo.disabled = state === "wait";
     body.scrollTop = 0;
-    body.classList.toggle("mt-dim", Boolean(bad));
    };
-   if (meaningCache.has(key)) {
+   const offerAgain = () => {
+    const btn = t.createElement("button");
+    btn.type = "button";
+    btn.className = "mt-word-btn mt-word-again";
+    btn.textContent = kind === "ai" ? "↻ 다시 물어보기" : "↻ 다시 찾기";
+    btn.addEventListener("click", () => show(kind, true));
+    body.appendChild(btn);
+   };
+   if (!again && meaningCache.has(key)) {
     put(meaningCache.get(key));
     return;
    }
-   put(kind === "ai" ? "AI에게 묻는 중…" : "뜻을 찾는 중…", true);
+   put(kind === "ai" ? "AI에게 묻는 중…" : "뜻을 찾는 중…", "wait");
+   // A server can stay silent for minutes: after a while the question can be sent again.
+   const slow = kind === "ai" && e.setTimeout(() => {
+    if (sheet === cur && cur.turn === turn && cur.ask === mine) redo.disabled = false;
+   }, 15e3);
    try {
     // Pressing the button again while waiting must not send a second (paid) request.
-    if (!meaningPending.has(key)) {
+    if (again || !meaningPending.has(key)) {
      const job = kind === "ai" ? aiMeaning(look, sentence) : quickMeaning(look);
      meaningPending.set(key, job);
-     job.catch(() => {}).then(() => meaningPending.delete(key));
+     meaningLatest.set(key, job);
+     job.catch(() => {}).then(() => {
+      if (meaningPending.get(key) === job) meaningPending.delete(key);
+     });
     }
-    const text = await meaningPending.get(key);
+    const asked = meaningPending.get(key);
+    const text = await asked;
     if (!text) throw new Error("empty");
-    if (meaningCache.size > 300) meaningCache.clear();
-    meaningCache.set(key, text);
+    const failed = kind === "ai" && answerError(text);
+    if (failed) throw failed;
+    if (meaningCache.size > 300) {
+     meaningCache.clear();
+     meaningLatest.clear();
+    }
+    if (!meaningLatest.has(key) || meaningLatest.get(key) === asked) meaningCache.set(key, text);
     put(text);
    } catch (err) {
     console.warn("[tap-original] word lookup failed", err);
-    put(err.note || (kind === "ai" ? "AI 답을 받지 못했어요. API 연결을 확인하거나 다른 탭에서 찾아 주세요." : "뜻을 가져오지 못했어요. 다른 탭에서 찾아 주세요."), true);
+    put(err.note || (kind === "ai" ? failNote((String(err?.message ?? err).match(/(?:^|\D)([45]\d\d)(?!\d)/) || [])[1]) : "뜻을 가져오지 못했어요."), "bad");
+   } finally {
+    e.clearTimeout(slow);
    }
   };
   body.textContent = "";
@@ -5117,8 +5208,20 @@
    } catch {}
   });
  }
+ const answerCss = `
+.mt-word-body > .mt-dim { opacity: .7; }
+.mt-ans-main { margin: 2px 0 8px; padding-bottom: 7px; border-bottom: 1px solid rgba(128, 128, 128, .25); font-size: 18px; font-weight: 700; line-height: 1.35; }
+.mt-ans-row { display: flex; align-items: baseline; }
+.mt-ans-row .mt-word-label { flex: none; width: 4.4em; margin-right: 6px; white-space: nowrap; }
+.mt-ans-text { flex: 1; min-width: 0; }
+.mt-ans-dim { font-size: .93em; opacity: .65; }
+.mt-word-btn.mt-word-again { display: block; margin: 10px 0 2px; padding: 7px 14px; border: 1px solid rgba(128, 128, 128, .5); border-radius: 8px; background: rgba(128, 128, 128, .14); }
+.mt-word-redo { flex: none; margin: 0; padding: 4px 10px; font: inherit; font-size: 12px; line-height: 1.5; white-space: nowrap; color: inherit; border: 1px solid rgba(128, 128, 128, .5); border-radius: 8px; background: rgba(128, 128, 128, .14); cursor: pointer; }
+.mt-word-redo[hidden] { display: none; }
+.mt-word-redo:disabled { opacity: .4; cursor: default; }
+`;
  const updateCss = "\n.mt-dot-mark { position: absolute; top: -3px; right: -3px; box-sizing: border-box; width: 10px; height: 10px; border: 2px solid var(--SmartThemeBlurTintColor, #222); border-radius: 50%; background: #e0452f; }\n.mt-set-seg-btn.mt-dot { position: relative; }\n#mt-orig-menu-item .mt-dot-mark { position: static; flex: none; width: 7px; height: 7px; margin-left: 6px; border: 0; }\n.mt-set-seg-btn.mt-dot::after { content: \"\"; position: absolute; border-radius: 50%; background: #e0452f; top: 4px; right: 7px; width: 7px; height: 7px; border: 0; }\n.mt-up { position: fixed; left: 50%; transform: translate(-50%, -100%); z-index: 99970; box-sizing: border-box; width: calc(100vw - 24px); max-width: 440px; padding: 14px 14px 10px; font-size: 14px; line-height: 1.5; text-align: left; color: var(--SmartThemeBodyColor, #ddd); --mt-tint: var(--SmartThemeBlurTintColor, #1f1f23); background: linear-gradient(var(--mt-tint), var(--mt-tint)), linear-gradient(var(--mt-tint), var(--mt-tint)), linear-gradient(var(--mt-tint), var(--mt-tint)), linear-gradient(var(--mt-tint), var(--mt-tint)), linear-gradient(var(--mt-tint), var(--mt-tint)); -webkit-backdrop-filter: blur(18px); backdrop-filter: blur(18px); border: 1px solid var(--SmartThemeBorderColor, rgba(128, 128, 128, .5)); border-radius: 14px; box-shadow: 0 8px 30px rgba(0, 0, 0, .3); }\n.mt-up [hidden], .mt-up-links [hidden] { display: none !important; }\n.mt-up-head { display: flex; align-items: center; gap: 10px; }\n.mt-up-head .mt-word-x { align-self: flex-start; }\n.mt-up-icon { flex: none; display: flex; align-items: center; justify-content: center; width: 34px; height: 34px; border-radius: 10px; color: var(--SmartThemeQuoteColor, currentColor); background: rgba(128, 128, 128, .16); }\n.mt-up-text { flex: 1; min-width: 0; }\n.mt-up-title { font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }\n.mt-up-sub { font-size: 12.5px; opacity: .7; }\n.mt-up-acts { display: flex; align-items: center; gap: 6px; margin-top: 10px; }\n.mt-up-acts:empty { margin-top: 4px; }\n.mt-up-btn, .mt-up-go { flex: none; min-height: 34px; margin: 0; padding: 6px 12px; font: inherit; font-size: 13.5px; color: inherit; white-space: nowrap; background: none; border: 0; border-radius: 9px; cursor: pointer; }\n.mt-up-go { transition: none !important; }\n.mt-up-btn { opacity: .85; }\n.mt-up-btn[aria-expanded] { padding-left: 2px; }\n.mt-up .mt-up-go, .mt-up-new .mt-up-go { padding: 6px 16px; font-weight: 600; text-shadow: none; background: var(--SmartThemeQuoteColor, #888); }\n.mt-up-notes { max-height: 30vh; margin-top: 10px; padding: 9px 12px; overflow-y: auto; font-size: 13px; background: rgba(128, 128, 128, .12); border-radius: 10px; }\n.mt-up-notes ul { margin: 0; padding: 0 0 0 18px; }\n.mt-up-notes li { margin: 2px 0; }\n.mt-up-notes b { display: block; margin-top: 4px; }\n.mt-up-now { display: flex; align-items: center; gap: 10px; margin-top: 8px; padding: 10px 12px; background: rgba(128, 128, 128, .1); border: 1px solid transparent; border-radius: 12px; }\n.mt-up-now.mt-up-new { border-color: var(--SmartThemeQuoteColor, currentColor); }\n.mt-up-now:not(.mt-up-new) .mt-up-go { background: rgba(128, 128, 128, .18); }\n.mt-up-now .mt-up-title { font-size: 14px; }\n.mt-up-links { display: flex; gap: 14px; margin-top: 4px; }\n";
- Nt.textContent = baseCss + presetCss + updateCss;
+ Nt.textContent = baseCss + presetCss + answerCss + updateCss;
  applyViewStyleVars();
  [ Nt, skinEl, varsEl ].forEach(el => {
   t.getElementById(el.id)?.remove();
