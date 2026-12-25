@@ -114,7 +114,8 @@
       trying: null,
       done: {
        kind: "fail",
-       version: version
+       version: version,
+       at: updateState.read().done?.at
       }
      });
      await boot.start(back);
@@ -4668,6 +4669,7 @@
  // ----- updates -----
  let updateInfo = null;
  let updateBusy = "";
+ let updateDone = null;
  let updateRun = 0;
  let updateStop = null;
  let updateSure = false;
@@ -4762,7 +4764,9 @@
   updateStop?.abort();
   redrawUpdate();
  }
- async function runUpdate() {
+ // Started in the settings and they are still open: they open again after the switch.
+ const inSettings = at => at === "settings" && t.getElementById(n.settingsId) ? at : "";
+ async function runUpdate(at) {
   let info = waiting();
   if (!info || updateBusy) return;
   const run = ++updateRun;
@@ -4806,7 +4810,8 @@
     trying: null,
     done: {
      kind: "up",
-     version: info.version
+     version: info.version,
+     at: inSettings(at)
     }
    })) throw new Error("no storage");
    await boot.start(info.version, code);
@@ -4818,7 +4823,7 @@
    redrawUpdate();
   }
  }
- function undoUpdate() {
+ function undoUpdate(at) {
   const {prev: prev} = updateState.read();
   if (!prev || updateBusy) return;
   const to = versionOk(prev) ? prev : "";
@@ -4828,7 +4833,8 @@
    skip: boot.current,
    done: {
     kind: "back",
-    version: to || boot.base
+    version: to || boot.base,
+    at: inSettings(at)
    }
   });
   boot.start(to);
@@ -4886,6 +4892,7 @@
   const spot = bar && bar.height && bar.top > e.innerHeight * .4 ? Math.min(low, bar.top - 10) : low;
   updateBox.style.top = `${Math.round(Math.max(spot, updateBox.offsetHeight + 6))}px`;
  }
+ const doneText = (kind, version) => kind === "fail" ? [ `${withRo(version)} 바꾸지 못했어요`, `쓰던 버전 ${withRo(boot.current)} 계속 쓸 수 있어요` ] : [ `${withRo(version)} ${kind === "back" ? "되돌렸어요" : "업데이트했어요"}`, "설정과 내 디자인은 그대로예요" ];
  function notice(kind, version) {
   closeNotice();
   const el = updateBox = t.createElement("div");
@@ -4946,11 +4953,10 @@
   } else {
    const fail = kind === "fail";
    icon.classList.add(fail ? "fa-triangle-exclamation" : kind === "back" ? "fa-rotate-left" : "fa-check");
-   part(".mt-up-title").textContent = fail ? `${withRo(version)} 바꾸지 못했어요` : kind === "back" ? `${withRo(version)} 되돌렸어요` : `${withRo(version)} 업데이트했어요`;
-   part(".mt-up-sub").textContent = fail ? `쓰던 버전 ${withRo(boot.current)} 계속 쓸 수 있어요` : "설정과 내 디자인은 그대로예요";
+   [part(".mt-up-title").textContent, part(".mt-up-sub").textContent] = doneText(kind, version);
    if (kind === "up" && updateState.read().prev) {
     gap();
-    add("이전 버전으로 되돌리기", "mt-up-btn", undoUpdate);
+    add("이전 버전으로 되돌리기", "mt-up-btn", () => undoUpdate());
    }
    part(".mt-word-x").addEventListener("click", closeNotice);
    updateTimer = e.setTimeout(closeNotice, 9e3);
@@ -4972,10 +4978,16 @@
    updateState.write({
     done: null
    });
-   if (versionOk(done.version)) notice(done.kind, done.version);
   }
   updateInfo = cleanInfo(updateState.read().info);
   showUpdateDots();
+  if (done && versionOk(done.version)) {
+   if (done.at === "settings") {
+    updateDone = done;
+    L(n.settingsOpenKey, JSON.stringify([ "basic" ]));
+    _t();
+   } else notice(done.kind, done.version);
+  }
   // Not while the chat is still being built.
   const look = () => checkUpdate(36e5).then(info => {
    if (info && !updateDead && !updateBox && notifyOn() && !(versionOk(updateState.read().skip) && !isNewer(info.version, updateState.read().skip))) notice("new", info.version);
@@ -5790,6 +5802,8 @@
   // Updates
   const upNow = i("upnow"), upGo = upNow.querySelector("button"), upList = i("uplist");
   let looking = false;
+  let result = updateDone;
+  updateDone = null;
   const lookNow = async maxAge => {
    if (looking || updateBusy) return;
    looking = true;
@@ -5810,6 +5824,11 @@
    upNow.classList.toggle("mt-up-new", Boolean(info));
    upNow.querySelector(".mt-up-title").textContent = info ? `새 버전 ${withI(info.version)} 있어요` : `지금 쓰는 버전 ${boot.current}`;
    upNow.querySelector(".mt-up-sub").textContent = updateNote || (info ? `지금 쓰는 버전 ${boot.current}` : looking ? "새 버전을 확인하는 중…" : updateSure ? "최신 버전이에요" : "");
+   if (result && !updateNote) {
+    const [title, sub] = doneText(result.kind, result.version);
+    upNow.querySelector(".mt-up-title").textContent = `${result.kind === "fail" ? "" : "✓ "}${title}`;
+    upNow.querySelector(".mt-up-sub").textContent = sub;
+   }
    upGo.textContent = info ? updateBusy || "업데이트" : "확인";
    upGo.style.color = "";
    if (info) inkOn(upGo);
@@ -5818,8 +5837,11 @@
    i("upback").hidden = !updateState.read().prev;
    if (!upList.hidden) upList.replaceChildren(notesList());
   };
-  upGo.addEventListener("click", () => waiting() ? runUpdate() : lookNow(-1));
-  i("upback").addEventListener("click", undoUpdate);
+  upGo.addEventListener("click", () => {
+   result = null;
+   if (waiting()) runUpdate("settings"); else lookNow(-1);
+  });
+  i("upback").addEventListener("click", () => undoUpdate("settings"));
   i("upnotes").addEventListener("click", ev => {
    upList.hidden = !upList.hidden;
    ev.currentTarget.setAttribute("aria-expanded", String(!upList.hidden));
@@ -5866,6 +5888,9 @@
   e.setTimeout(() => {
    if (!r.isConnected) return;
    redrawUpdate();
+   if (result) upNow.scrollIntoView({
+    block: "center"
+   });
    lookNow(3e5);
   }, 0);
   // Resetting needs a second press. Moving to another tab cancels it.
