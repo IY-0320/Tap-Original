@@ -788,7 +788,7 @@
   if (!g || !e) return false;
   try {
    for (let t = e; t && t.nodeType === 1; t = t.parentElement) {
-    if (t.hasAttribute("data-mt-holder") || t.matches(n.rootSelector)) {
+    if (t.hasAttribute("data-mt-holder") || t.matches(n.rootSelector) || t.matches(keptSelector)) {
      return false;
     }
     if (t.matches(g)) return true;
@@ -939,13 +939,14 @@
     id: id,
     block: block,
     seg: seg,
-    text: e.dataset.mtShown
+    text: e.dataset.mtShown,
+    kept: keptRoot(e)
    };
-  }).filter(e => Number.isFinite(e.id) && e.text);
+  }).filter(e => (e.kept || Number.isFinite(e.id)) && e.text);
   if (clearCards) Ce(); else t.querySelectorAll(n.ownViewSelector).forEach(e => e.remove());
   e.forEach(e => {
    const o = t.querySelector(`${n.chatSelector} ${n.messageSelector}[mesid="${e.id}"]`);
-   const r = o?.querySelector(n.rootSelector);
+   const r = e.kept || o?.querySelector(n.rootSelector);
    if (!r) return;
    try {
     We(null, {
@@ -1371,7 +1372,7 @@
   return fe(r).split(/\n{2,}/).map(e => `<p>${e.replace(/\n/g, "<br>")}</p>`).join("");
  }
  function me(e, n) {
-  let o = caretNode(t, e.clientX, e.clientY);
+  let o = e.node || caretNode(t, e.clientX, e.clientY);
   if (!o || !n.contains(o) || _(o)) {
    o = e.target;
   }
@@ -1390,10 +1391,170 @@
  function ge(e, t) {
   copyViewStyle(z(e), t);
  }
+ // ----- messages kept outside the chat -----
+ // An archive window draws a saved message in a dialog of its own, built like a chat message
+ // (message > block > text). It has no message number and the chat no longer holds it, so the
+ // original is looked up in what the chat's metadata keeps or points to.
+ const keptMessage = "dialog [is_user][is_system]";
+ const keptSelector = `${keptMessage} > * > *`;
+ function keptRoot(el) {
+  const root = el?.closest?.(keptSelector);
+  if (!root || root.closest(n.chatSelector) || root.closest(keptMessage).matches(n.messageSelector)) return null;
+  return root;
+ }
+ const rootOf = el => el.closest(n.rootSelector) || keptRoot(el);
+ const inReach = el => Boolean(el.closest(n.chatSelector) || keptRoot(el));
+ // A dialog covers and blocks the rest of the page: our windows open inside it.
+ const layerOf = el => el?.ownerDocument === t && el.closest("dialog[open]") || t.body;
+ const keptFound = new WeakMap;
+ const keptBusy = new WeakMap;
+ const keptOthers = new WeakMap;
+ let keptFiles = new Map;
+ // Messages and names of files inside saved data, whatever its exact shape.
+ function gatherKept(data, out, depth = 0) {
+  if (!data || typeof data !== "object" || depth > 9) return out;
+  if (typeof data.mes === "string") {
+   out.messages.push(data);
+   return out;
+  }
+  if (typeof data.file === "string" && /^[\w-][\w.-]*\.json$/.test(data.file)) out.files.add(data.file);
+  for (const key in data) {
+   if (data[key] && typeof data[key] === "object") gatherKept(data[key], out, depth + 1);
+  }
+  return out;
+ }
+ function readKeptFile(name, used) {
+  used.add(name);
+  if (!keptFiles.has(name)) {
+   const job = e.fetch(`/user/files/${name}`, {
+    headers: c().getRequestHeaders?.() || {}
+   }).then(res => {
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
+   }).then(data => gatherKept(data, {
+    messages: [],
+    files: new Set
+   }));
+   job.catch(() => keptFiles.delete(name));
+   keptFiles.set(name, job);
+  }
+  return keptFiles.get(name);
+ }
+ async function readKept(data, used) {
+  const first = gatherKept(data, {
+   messages: [],
+   files: new Set
+  });
+  const all = first.messages;
+  const seen = new Set;
+  let next = [ ...first.files ];
+  while (next.length) {
+   next.forEach(name => seen.add(name));
+   const parts = [];
+   for (let k = 0; k < next.length; k += 4) {
+    parts.push(...await Promise.all(next.slice(k, k + 4).map(name => readKeptFile(name, used).catch(err => {
+     console.warn("[tap-original] saved messages could not be read", err);
+     return null;
+    }))));
+   }
+   const found = new Set;
+   parts.forEach(part => {
+    if (!part) return;
+    for (const msg of part.messages) all.push(msg);
+    part.files.forEach(name => seen.has(name) || found.add(name));
+   });
+   next = [ ...found ];
+  }
+  return all;
+ }
+ // The window can also list what other chats of the same character keep.
+ async function otherKept(used) {
+  const ctx = c();
+  const who = ctx.groupId == null && ctx.characters?.[ctx.characterId]?.avatar;
+  if (!who) return [];
+  const res = await e.fetch("/api/characters/chats", {
+   method: "POST",
+   headers: ctx.getRequestHeaders(),
+   body: JSON.stringify({
+    avatar_url: who,
+    metadata: true
+   })
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return readKept(Object.values(await res.json() || {}).map(chat => chat?.chat_metadata), used);
+ }
+ const flatText = text => String(text ?? "").replace(/[^\p{L}\p{N}]+/gu, "");
+ const flatMarkup = text => flatText(plainEntities(String(text ?? "").replace(/<(style|script)\b[\s\S]*?<\/\1>/gi, " ").replace(/<[^>]*>/g, " ")));
+ function plainEntities(text) {
+  if (!/&[#\w]+;/.test(text)) return text;
+  const box = t.createElement("textarea");
+  box.innerHTML = text;
+  return box.value;
+ }
+ // Which saved message is on screen, and whether it is its translation or its original.
+ function matchKept(root, messages) {
+  const lines = Z(root).map(seg => flatText(seg.text)).filter(Boolean);
+  const total = lines.reduce((sum, line) => sum + line.length, 0);
+  if (!total) return null;
+  let best = null;
+  messages.forEach(msg => {
+   const extra = msg.extra || {};
+   const shown = n.getShownText(msg);
+   const sides = [ {
+    shown: shown,
+    other: n.getOtherText(msg),
+    label: n.getOtherLabel(msg)
+   }, {
+    shown: msg.mes,
+    other: extra.original_translation_backup || shown,
+    label: msg.is_user && !extra.original_translation_backup ? "원문" : "번역문"
+   } ];
+   sides.forEach(side => {
+    if (!u(side.shown)) return;
+    const text = flatMarkup(side.shown);
+    if (!text) return;
+    let hit = 0;
+    for (const line of lines) if (text.includes(line)) hit += line.length;
+    hit /= total;
+    if (hit < .5) return;
+    const score = hit + .2 * Math.min(total, text.length) / Math.max(total, text.length);
+    if (!best || score > best.score) best = {
+     score: score,
+     msg: msg,
+     ...side
+    };
+   });
+  });
+  return best;
+ }
+ function findKept(root) {
+  if (keptFound.has(root)) return Promise.resolve(keptFound.get(root));
+  if (keptBusy.has(root)) return keptBusy.get(root);
+  const job = (async () => {
+   const used = new Set;
+   let hit = matchKept(root, await readKept(c().chatMetadata, used));
+   if (!hit) {
+    const win = root.closest("dialog");
+    if (!keptOthers.has(win)) {
+     const rest = otherKept(used);
+     rest.catch(() => keptOthers.delete(win));
+     keptOthers.set(win, rest);
+    }
+    hit = matchKept(root, await keptOthers.get(win));
+   } else keptFiles = new Map([ ...keptFiles ].filter(([name]) => used.has(name)));
+   if (hit) keptFound.set(root, hit);
+   return hit;
+  })().catch(err => {
+   console.warn("[tap-original] saved message not found", err);
+   return null;
+  }).finally(() => keptBusy.delete(root));
+  keptBusy.set(root, job);
+  return job;
+ }
  const pe = 4;
  const ye = 6;
  function xe(e, o) {
-  const r = e.closest(n.rootSelector);
+  const r = rootOf(e);
   if (!r) return null;
   let i = e;
   for (let e = 0; e < 4 && i; e++) {
@@ -1766,7 +1927,7 @@
   const parts = lines.length ? lines.map(el => el.textContent) : [ box.textContent ];
   return parts.map(s => String(s).split("\n").map(ln => ln.replace(/[ \t ]+/g, " ").trim()).join("\n").replace(/\n{3,}/g, "\n\n").trim()).filter(Boolean).join("\n\n");
  }
- async function copyText(text) {
+ async function copyText(text, near) {
   try {
    if (e.navigator?.clipboard?.writeText) {
     await e.navigator.clipboard.writeText(text);
@@ -1781,7 +1942,7 @@
    ta.style.position = "fixed";
    ta.style.left = "-9999px";
    ta.style.opacity = "0";
-   t.body.appendChild(ta);
+   layerOf(near).appendChild(ta);
    ta.select();
    return Boolean(t.execCommand("copy"));
   } catch {
@@ -1863,7 +2024,7 @@
   };
   const copyAll = async () => {
    const turn = asked;
-   const ok = await copyText(viewPlainText(e));
+   const ok = await copyText(viewPlainText(e), e);
    if (turn !== asked) return;
    showChoice(ok ? "✓ 전체 복사됨" : "복사하지 못했어요");
    const shown = asked;
@@ -1942,11 +2103,14 @@
   };
   Ke = false;
   je();
+  // Reading the saved messages starts with the touch, so the box opens without a wait.
+  const kept = ke && keptRoot(t.target);
+  if (kept) findKept(kept);
   if (!b) return;
   const o = t.target;
   if (!o?.closest) return;
   const r = o.closest(n.ownViewSelector);
-  if (!r || !r.closest(n.chatSelector) || r.classList.contains("mt-selecting")) return;
+  if (!r || !inReach(r) || r.classList.contains("mt-selecting")) return;
   if (o.closest(".mt-orig-edit") || Ee(t, r)) return;
   He = e.setTimeout(() => {
    He = 0;
@@ -1978,7 +2142,7 @@
    if (!a?.closest) return;
    const t = e.getSelection ? String(e.getSelection()) : "";
    if (t.trim()) return;
-   if (ze) {
+   if (ze && !i.again) {
     const e = Math.hypot(i.clientX - ze.x, i.clientY - ze.y);
     const t = Date.now() - ze.time;
     if (e > o || t > r) return;
@@ -1999,25 +2163,39 @@
     Se(s);
     return;
    }
-   l = a.closest(n.rootSelector);
-   if (!l || !l.closest(n.chatSelector)) return;
+   l = rootOf(a);
+   if (!l || !inReach(l)) return;
    if (a.closest(n.ignoreSelector)) return;
    if (A(a)) {
     return;
    }
   }
-  const d = l.closest(n.messageSelector);
-  const f = n.getMessageId(d);
-  if (!Number.isFinite(f)) {
+  const kept = keptRoot(l) ? keptFound.get(l) : null;
+  if (!kept && keptRoot(l)) {
+   if (s || i.again) return;
+   const tap = {
+    target: a,
+    clientX: i.clientX,
+    clientY: i.clientY,
+    node: me(i, l),
+    again: true
+   };
+   findKept(l).then(hit => {
+    if (hit && a.isConnected) We(tap);
+   });
+   return;
+  }
+  const f = kept ? undefined : n.getMessageId(l.closest(n.messageSelector));
+  if (!kept && !Number.isFinite(f)) {
    return;
   }
   const h = c();
-  const m = h.chat?.[f];
+  const m = kept ? kept.msg : h.chat?.[f];
   if (!m) {
    return;
   }
-  const g = n.getShownText(m);
-  const p = n.getOtherText(m);
+  const g = kept ? kept.shown : n.getShownText(m);
+  const p = kept ? kept.other : n.getOtherText(m);
   if (!g) {
    return;
   }
@@ -2070,7 +2248,7 @@
    return;
   }
   if (!s && !Ie(b[L])) return;
-  const $ = `${f}|${C}|${M}`;
+  const $ = `${kept ? "kept" : f}|${C}|${M}`;
   const O = Array.from(l.querySelectorAll(n.ownViewSelector)).find(e => e.dataset.mtKey === $);
   if (O) {
    if (!s) Se(O);
@@ -2089,7 +2267,9 @@
   const pHashes = P.map(e => I(e.text));
   let occ = 0;
   for (let k2 = 0; k2 < L; k2++) if (b[k2].text === b[L].text) occ++;
-  const V = [ "v2", f, I(g), I(p), I(b[L].text), occ ].join("|");
+  let V = [ "v2", kept ? "kept" : f, I(g), I(p), I(b[L].text), occ ].join("|");
+  // A range corrected while the message was in the chat still counts.
+  if (kept && !v[V]) V = Object.keys(v).find(key => key.startsWith("v2|") && key.slice(key.indexOf("|", 3)) === V.slice(7)) || V;
   const legacyKey = [ f, I(g), I(p), P.length, L ].join("|");
   const fixed = resolvePicks(v[V], pHashes) || spread(resolveLegacyFix(v[legacyKey], P.length));
   const F = fixed || R;
@@ -2141,7 +2321,7 @@
   H.classList.toggle("mt-hold", b0());
   H.dataset.mtKey = $;
   H.dataset.mtShown = _.text;
-  H.setAttribute("data-label", n.getOtherLabel(m));
+  H.setAttribute("data-label", kept ? kept.label : n.getOtherLabel(m));
   H.dataset.mtLang = langOf(P.map(x2 => x2.text).join(" "));
   we(E, M, H);
   if (j) w.set(H, j);
@@ -2834,7 +3014,7 @@
   };
   close.addEventListener("click", closePicker);
   done.addEventListener("click", closePicker);
-  t.body.appendChild(el);
+  layerOf(view).appendChild(el);
   picker = {
    el: el,
    view: view,
@@ -2956,7 +3136,7 @@
   el.setAttribute("role", "dialog");
   el.setAttribute("aria-label", "단어 찾기");
   el.innerHTML = '<div class="mt-word-head"><div class="mt-word-title"></div><button type="button" class="mt-word-x" aria-label="닫기">✕</button></div><div class="mt-word-base"></div><div class="mt-set-seg mt-word-tabs" role="group" aria-label="뜻 찾는 방법"></div><div class="mt-word-body"></div><div class="mt-word-acts"></div>';
-  t.body.appendChild(el);
+  layerOf(info.view).appendChild(el);
   sheet = {
    el: el,
    info: info,
@@ -3083,7 +3263,7 @@
   gap.className = "mt-word-gap";
   acts.appendChild(gap);
   add("복사", async btn => {
-   btn.textContent = await copyText(surface) ? "복사됨" : "복사 실패";
+   btn.textContent = await copyText(surface, info.view) ? "복사됨" : "복사 실패";
   });
   const link = t.createElement("a");
   link.className = "mt-word-btn";
