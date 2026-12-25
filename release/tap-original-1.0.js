@@ -254,6 +254,14 @@
   }
   return false;
  }
+ const buttonWords = new Set([ "btn", "button", "icon", "ico", "toggle", "control", "controls", "ctrl" ]);
+ // "speaker", "scene-text" or "menu-name" can just as well be the class of plain text, so text needs
+ // another sign of being a button: a word like "btn" in the class, or a pointer cursor (checked separately).
+ function isNamedControl(el) {
+  if (!classHasControlWord(el)) return false;
+  if (!/[\p{L}\p{N}]/u.test(el.textContent)) return true;
+  return Array.from(el.classList).some(tok => tok.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[\s_-]+/).some(part => buttonWords.has(part)));
+ }
  const u = e => String(e ?? "").replace(/\s+/g, " ").trim();
  let d = [];
  let f = [];
@@ -1485,7 +1493,7 @@
     if (e === t) break;
     if (!e || e.nodeType !== 1) continue;
     try {
-     if (e.matches(n.viewControlSelector) || classHasControlWord(e)) return true;
+     if (e.matches(n.viewControlSelector) || isNamedControl(e)) return true;
      const t = e.ownerDocument?.defaultView;
      if (t && t.getComputedStyle(e).cursor === "pointer") return true;
     } catch {}
@@ -1621,6 +1629,7 @@
    a.forEach(prop => view.style.removeProperty(prop));
    if (!cs) return;
    copyViewStyle(cs, view);
+   if (view.ownerDocument !== t) recolor(view, styleSource.get(view));
    if (/^H[1-6]$/.test(view.tagName) && !view.style.fontWeight && !skinOwns("font-weight")) view.style.setProperty("font-weight", "bold");
   });
   const pic = viewSkins[viewStyle.skin]?.my?.pic;
@@ -3392,8 +3401,13 @@
   strings.forEach(it2 => {
    if (!byText.has(it2.shown)) byText.set(it2.shown, it2.other);
   });
+  const onPage = new Map;
+  N.shown.texts.forEach((tx, k) => {
+   if (N.other.texts[k] !== undefined && !onPage.has(tx)) onPage.set(tx, N.other.texts[k]);
+  });
   N.index = {
    pieces: pieces,
+   onPage: onPage,
    byText: byText,
    joinText: joinText,
    joinFirst: Array.from(joinText.keys()).sort((x2, y2) => y2.length - x2.length),
@@ -3701,7 +3715,8 @@
    const out = [];
    let sure = 0;
    for (const cap of caps || []) {
-    const known = index.byText.get(u(cap));
+    // The slot may also hold text read from the page, such as the label of a tapped button.
+    const known = index.byText.get(u(cap)) ?? index.onPage.get(u(cap));
     // Several words with no known original: the slot swallowed other text, so this is not a match.
     if (known === undefined && (weak ? /\p{L}/u : /\p{L}\S*\s+\S*\p{L}/u).test(cap)) return null;
     if (known !== undefined) sure++;
@@ -3910,6 +3925,39 @@
   const r = Math.min(n.bottom, o.bottom) - Math.max(n.top, o.top);
   return r > Math.min(n.height, o.height) * .5;
  }
+ // Text sitting wholly in a badge, label or <strong> looks like that element, not like the block around it.
+ function lookSource(block, nodes) {
+  let el = nodes.length ? nodes[0].parentElement : null;
+  while (el && !nodes.every(node => el.contains(node))) el = el.parentElement;
+  return el && block.contains(el) ? el : block;
+ }
+ const alphaOf = color => {
+  if (color === "transparent") return 0;
+  const m2 = /^rgba|[/]/.test(color) && /[,/]\s*([\d.]+)(%?)\s*\)$/.exec(color);
+  return m2 ? Number(m2[1]) / (m2[2] ? 100 : 1) : 1;
+ };
+ // The text colour of a filled badge or of see-through gradient text is made for its own background.
+ // Outside it, the box takes the colour of the first element around it without one.
+ function colorSource(win, src, view) {
+  let el = src;
+  while (el && !el.contains(view) && el.parentElement) {
+   const cs = win.getComputedStyle(el);
+   const filled = cs.backgroundImage !== "none" || alphaOf(cs.backgroundColor) > .4;
+   const hollow = Math.min(alphaOf(cs.color), alphaOf(cs.webkitTextFillColor || cs.color)) < .3;
+   if (!filled && !hollow) break;
+   el = el.parentElement;
+  }
+  return el || src;
+ }
+ function recolor(view, src) {
+  if (!viewStyle.follow || skinOwns("color")) return;
+  const win = view.ownerDocument.defaultView;
+  const el = colorSource(win, src, view);
+  if (el === src) return;
+  const cs = win.getComputedStyle(el);
+  view.style.setProperty("color", cs.color);
+  view.style.setProperty("text-shadow", cs.textShadow);
+ }
  function St(e) {
   let t = e;
   for (let n = e.nextElementSibling; n; n = n.nextElementSibling) {
@@ -4060,7 +4108,10 @@
    if (el === body || el === doc.documentElement) break;
    let ctl = false;
    try {
-    if (el.matches(n.viewControlSelector) || classHasControlWord(el)) {
+    if (el.tagName === "LABEL" && !el.control) {
+     // A label tag used for plain text.
+     ctl = win.getComputedStyle(el).cursor === "pointer";
+    } else if (el.matches(n.viewControlSelector) || isNamedControl(el)) {
      ctl = true;
     } else if (win.getComputedStyle(el).cursor === "pointer") {
      const par = el.parentElement;
@@ -4116,6 +4167,11 @@
     shown: tapped,
     other: joined
    } ]
+  };
+  const composed = pieceHits(N, tapped);
+  if (composed.length) return {
+   el: node.parentElement,
+   hits: composed
   };
   const hits = [];
   N.shown.texts.forEach((tx, k) => {
@@ -4176,7 +4232,9 @@
    vt(e, true);
    return;
   }
-  if (d.closest(n.ignoreSelector)) return;
+  const skip = d.closest(n.ignoreSelector);
+  // In a card, preformatted text and a label without a field are ordinary text.
+  if (skip && !(skip.tagName === "PRE" || skip.tagName === "LABEL" && !skip.control)) return;
   if (isCardControl(i, l)) {
    cardDebug("tapped a clickable element in the card");
    return;
@@ -4383,9 +4441,10 @@
   W.dataset.mtOrder = String(H);
   W.setAttribute("data-label", n.getOtherLabel(v));
   const Q = Boolean(V && V.line.br) || Boolean(K);
+  const src = V ? lookSource(P, V.line.nodes) : P;
+  copyViewStyle(f.getComputedStyle(src), W);
+  styleSource.set(W, src);
   if (!Q) {
-   copyViewStyle(f.getComputedStyle(P), W);
-   styleSource.set(W, P);
    W.style.setProperty("margin-top", "calc(4px + var(--mt-gap-extra, 0) * 1px)");
   }
   W.style.setProperty("white-space", "pre-line");
@@ -4440,6 +4499,7 @@
   W.dataset.mtLang = langOf(S);
   put(G.ref);
   if (panel && spills(f, panel, W)) put(panel);
+  recolor(W, src);
   veilView(W);
   vt(e);
   dress(W);
@@ -4555,11 +4615,11 @@
   }
   r.style = t.createElement("style");
   r.style.id = n.styleId;
-  r.style.textContent = Nt.textContent + cardCss;
+  r.style.textContent = forCard(cardReset + Nt.textContent + cardCss);
   r.skinEl = t.createElement("style");
-  r.skinEl.textContent = skinEl.textContent;
+  r.skinEl.textContent = forCard(skinEl.textContent);
   r.varsEl = t.createElement("style");
-  r.varsEl.textContent = varsEl.textContent;
+  r.varsEl.textContent = forCard(varsEl.textContent);
   (t.head || t.documentElement).append(r.style, r.skinEl, r.varsEl);
   Ue.set(e, r);
  }
@@ -4616,6 +4676,19 @@
   Je.clear();
  }
  // A card's own rules for "button" or "*" must not reach the buttons in our boxes.
+ // Rules of the card such as ".note div { padding: 20px }" would win over ours: raise ours above them.
+ const forCard = css => css.replace(/\.mt-orig-view(?![\w-])/g, ".mt-orig-view:not(#mt-none)");
+ // Text settings a box would otherwise inherit from the card, and the parts a card's "span" or "div" rules hit.
+ const cardReset = `
+.mt-orig-view { position: static; float: none; width: auto; min-width: 0; max-width: none; height: auto; min-height: 0; max-height: none; border: 0; outline: 0; transform: none; filter: none; text-decoration: none; overflow: visible; -webkit-text-fill-color: currentcolor; -webkit-text-stroke-width: 0; text-transform: none; text-indent: 0; word-spacing: normal; word-break: normal; overflow-wrap: anywhere; }
+.mt-orig-view .mt-orig-line, .mt-orig-view .mt-w, .mt-orig-view .mt-rw, .mt-orig-view .mt-rb { position: static; float: none; width: auto; min-width: 0; max-width: none; height: auto; margin: 0; padding: 0; color: inherit; background: none; border: 0; font: inherit; letter-spacing: inherit; text-shadow: inherit; opacity: 1; transform: none; box-shadow: none; }
+.mt-orig-view::before, .mt-orig-view::after { content: none; }
+.mt-orig-view .mt-orig-line { display: block; }
+.mt-orig-view .mt-w, .mt-orig-view .mt-rw { display: inline; }
+.mt-orig-view .mt-rb { display: ruby; }
+.mt-orig-view .mt-w { border-bottom: 1px dotted currentColor; border-radius: 3px; }
+.mt-orig-view .mt-w-on { background: rgba(128, 128, 128, .35); }
+`;
  const cardCss = "\n.mt-orig-view .mt-orig-edit-btn.mt-orig-edit-btn { display: inline-block; float: none; position: static; width: auto; min-width: 0; max-width: none; height: auto; min-height: 32px; margin: 0; padding: 4px 8px; font: inherit; color: inherit; background: none; border: 0; border-radius: 7px; box-shadow: none; transform: none; text-shadow: none; text-transform: none; letter-spacing: normal; }\n.mt-orig-view .mt-orig-sub .mt-orig-edit-btn.mt-orig-edit-btn { padding: 4px 12px; background: rgba(128, 128, 128, .18); }\n.mt-orig-view .mt-orig-edit-btn.mt-orig-edit-btn.mt-on { background: rgba(128, 128, 128, .22); box-shadow: inset 0 0 0 1px currentColor; }\n.mt-orig-view .mt-orig-edit-btn.mt-orig-edit-btn:active { background: rgba(128, 128, 128, .35); }\n.mt-orig-view .mt-orig-edit-btn.mt-orig-edit-btn[data-act=\"done\"] { margin-left: auto; }\n.mt-orig-view.mt-selecting *:not(rt) { -webkit-user-select: text !important; user-select: text !important; }\n.mt-orig-view.mt-selecting .mt-orig-edit, .mt-orig-view.mt-selecting .mt-orig-edit * { -webkit-user-select: none !important; user-select: none !important; }\n";
  const Nt = t.createElement("style");
  Nt.id = n.styleId;
@@ -4647,8 +4720,8 @@
   setCss(varsEl, vars);
   Ue.forEach(r => {
    try {
-    setCss(r.skinEl, skin);
-    setCss(r.varsEl, vars);
+    setCss(r.skinEl, forCard(skin));
+    setCss(r.varsEl, forCard(vars));
    } catch {}
   });
  }
