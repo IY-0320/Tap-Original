@@ -2317,7 +2317,7 @@
   H.classList.add("mt-orig-view");
   // A read-aloud tool that has paired the lines on screen with the original counts them again:
   // the box is marked as one it skips, or the extra lines would undo the pairs.
-  if (l.dataset.svPaired === "1") H.dataset.svThought = "mt";
+  if (l.dataset.svPaired === "1" || l.dataset.svUnpaired === "1") H.dataset.svThought = "mt";
   H.classList.toggle("mt-hold", b0());
   H.dataset.mtKey = $;
   H.dataset.mtShown = _.text;
@@ -5122,7 +5122,40 @@
    Tt(e);
   });
  }
+ // Switching such a tool to the original while boxes are open: it has just counted the lines in
+ // the boxes too, so it turned every button off or, if the number happened to fit, paired the
+ // wrong lines. The boxes are marked as skipped,
+ // what it put in them is taken out, and it is made to look at the message again.
+ function skipBoxes(root) {
+  if (root.dataset.svUnpaired !== "1" && root.dataset.svPaired !== "1") return;
+  const boxes = Array.from(root.querySelectorAll(n.ownViewSelector)).filter(box => box.dataset.svThought !== "mt" && box.querySelector(".sv-inline-actions"));
+  boxes.forEach(box => {
+   box.dataset.svThought = "mt";
+   box.querySelectorAll(".sv-inline-actions").forEach(el => el.remove());
+   box.querySelectorAll("[data-sv-thought]").forEach(el => delete el.dataset.svThought);
+   box.querySelectorAll(".sv-utterance").forEach(el => {
+    const host = el.parentNode;
+    el.replaceWith(...el.childNodes);
+    host.normalize();
+   });
+   const news = t.createComment("");
+   box.appendChild(news);
+   news.remove();
+   settle(box);
+  });
+  // The tip it left says the lines don't match, which is no longer true.
+  if (boxes.length) root.querySelectorAll(".sv-play-btn").forEach(btn => btn.removeAttribute("title"));
+ }
+ const pairWatch = new e.MutationObserver(list => new Set(list.map(rec => rec.target)).forEach(root => {
+  if (root.matches(n.rootSelector)) skipBoxes(root);
+ }));
  function Lt() {
+  const chat = t.querySelector(n.chatSelector);
+  if (chat) pairWatch.observe(chat, {
+   attributes: true,
+   attributeFilter: [ "data-sv-unpaired", "data-sv-paired" ],
+   subtree: true
+  });
   if (!n.cardSupport) return;
   Mt();
   const o = t.querySelector(n.chatSelector);
@@ -5145,6 +5178,7 @@
   });
  }
  function It() {
+  pairWatch.disconnect();
   et?.disconnect();
   et = null;
   e.clearTimeout(tt);
